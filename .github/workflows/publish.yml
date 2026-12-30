@@ -4,6 +4,9 @@
 # It downloads that release's VSIX, checks it against the release's SHA256SUMS, and publishes it.
 # A version a store already has is skipped there.
 #
+# It also runs every 30 minutes on a schedule to auto-publish new r-spring/entomatica GitHub
+# releases when either Open VSX or the VS Code Marketplace is behind.
+#
 # This repository holds the only store credentials, so an extension's own repository needs none:
 #   VS Code Marketplace: trusted publishing. Publisher r-spring has one Trusted Publishing policy for
 #     this repository and workflow file publish.yml. No token is stored.
@@ -24,15 +27,90 @@ on:
         description: The release tag, for example v1.0.0, or system-open-v1.0.0 in utilities
         required: true
         type: string
+  schedule:
+    - cron: '*/30 * * * *'
 
 permissions: {}
 
 concurrency:
-  group: publish-${{ inputs.repo }}
+  group: publish-${{ inputs.repo || 'entomatica' }}
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      repo: ${{ steps.pick.outputs.repo }}
+      tag: ${{ steps.pick.outputs.tag }}
+      should_publish: ${{ steps.pick.outputs.should_publish }}
+    steps:
+      - name: Resolve target repository and release tag
+        id: pick
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$INPUT_REPO" =~ ^[A-Za-z0-9._-]+$ && "$INPUT_TAG" =~ ^([a-z0-9-]+-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            {
+              echo "repo=$INPUT_REPO"
+              echo "tag=$INPUT_TAG"
+              echo "should_publish=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Scheduled sync: check latest stable r-spring/entomatica release against both stores.
+          repo="entomatica"
+          owner="$GITHUB_REPOSITORY_OWNER"
+          rel_json="$(gh release view --repo "$owner/$repo" --json tagName,isDraft,isPrerelease,assets)"
+          resolved="$(printf '%s' "$rel_json" | node -e '
+            const r = JSON.parse(require("fs").readFileSync(0, "utf8"));
+            if (!r || r.isDraft || r.isPrerelease) process.exit(0);
+            const tag = String(r.tagName || "");
+            if (!/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(tag)) process.exit(0);
+            const assets = Array.isArray(r.assets) ? r.assets.map((a) => String(a.name || "")) : [];
+            const vsix = assets.filter((n) => n.endsWith(".vsix"));
+            if (vsix.length !== 1 || !assets.includes("SHA256SUMS")) process.exit(0);
+            process.stdout.write(tag);
+          ')"
+          if [[ -z "$resolved" ]]; then
+            echo "No publishable stable release found for $owner/$repo; skipping."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ver="${resolved#v}"
+
+          ovsx_ver="$(curl -sSf --retry 3 --retry-delay 2 --max-time 20 "https://open-vsx.org/api/${owner}/${repo}" \
+            | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); process.stdout.write(String(d.version || ""));' || true)"
+          mp_ver="$(curl -sSf --retry 3 --retry-delay 2 --max-time 20 -X POST \
+            "https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery" \
+            -H "Content-Type: application/json" \
+            -H "Accept: application/json;api-version=3.0-preview.1" \
+            -d "{\"filters\":[{\"criteria\":[{\"filterType\":7,\"value\":\"${owner}.${repo}\"}]}],\"flags\":914}" \
+            | node -e 'const d = JSON.parse(require("fs").readFileSync(0, "utf8")); const v = d.results?.[0]?.extensions?.[0]?.versions?.[0]?.version; process.stdout.write(String(v || ""));' || true)"
+
+          echo "Latest release: $resolved ($ver) | Open VSX: ${ovsx_ver:-unknown} | Marketplace: ${mp_ver:-unknown}"
+          if [[ "$ovsx_ver" == "$ver" && "$mp_ver" == "$ver" ]]; then
+            echo "Both stores already have $ver; skipping."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "repo=$repo"
+            echo "tag=$resolved"
+            echo "should_publish=true"
+          } >> "$GITHUB_OUTPUT"
+
   publish:
+    needs: [resolve]
+    if: needs.resolve.outputs.should_publish == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -56,8 +134,8 @@ jobs:
       - name: Download the release's VSIX and check it
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ inputs.repo }}
-          TAG: ${{ inputs.tag }}
+          REPO: ${{ needs.resolve.outputs.repo }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           [[ "$REPO" =~ ^[A-Za-z0-9._-]+$ && "$TAG" =~ ^([a-z0-9-]+-)?v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           mkdir vsix && cd vsix

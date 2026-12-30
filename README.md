@@ -22,6 +22,8 @@ gh run watch -R r-spring/extension-publisher
 
 The workflow downloads the VSIX, checks it against `SHA256SUMS`, and publishes it to both stores. A version a store already has is skipped there, so a second run is safe.
 
+`publish.yml` also runs every 30 minutes on a schedule to publish new `r-spring/entomatica` GitHub releases automatically when either Open VSX or the VS Code Marketplace is behind.
+
 ## One-time setup
 
 Done once for this repository. It covers every extension, old and new.
